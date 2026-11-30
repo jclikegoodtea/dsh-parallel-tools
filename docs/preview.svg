@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300" role="img">
+  <path d="M78 92V208" fill="none" stroke="#3fa9f5" stroke-width="3" stroke-linecap="round"/>
+  <path d="M78 92H424" fill="none" stroke="#1f7fd0" stroke-width="3" stroke-linecap="round" opacity="0.85"/>
+  <path d="M78 150H424" fill="none" stroke="#3fa9f5" stroke-width="3" stroke-linecap="round"/>
+  <path d="M78 208H424" fill="none" stroke="#7fd4ff" stroke-width="3" stroke-linecap="round"/>
+  <path d="M424 92V208" fill="none" stroke="#3fa9f5" stroke-width="3" stroke-linecap="round"/>
+  <path d="M286 78V222" fill="none" stroke="#8b949e" stroke-width="2" stroke-dasharray="5 9" opacity="0.5"/>
+  <circle cx="286" cy="92" r="9" fill="#1f7fd0"/>
+  <circle cx="286" cy="150" r="9" fill="#3fa9f5"/>
+  <circle cx="286" cy="208" r="9" fill="#7fd4ff"/>
+  <rect x="474" y="120" width="104" height="60" rx="16" fill="none" stroke="#8b949e" stroke-width="2" opacity="0.55"/>
+  <circle cx="514" cy="150" r="9" fill="#3fb950"/>
+  <circle cx="514" cy="150" r="16" fill="none" stroke="#3fb950" stroke-width="2" opacity="0.35"/>
+  <path d="M540 132h22M540 150h18M540 168h22" fill="none" stroke="#8b949e" stroke-width="3" stroke-linecap="round" opacity="0.55"/>
+</svg>

@@ -1,0 +1,18 @@
+{
+  "meta": {
+    "title": "工具并行调度",
+    "description": "让只读的 pwsh、grep、glob 调用真正并行执行，而不是一条接一条地排队，并展示每一批调用的调度结构。点击会话标题右侧的小圆点打开批次面板；红点表示该批有调用失败。",
+    "detail": "docs/DETAIL.zh.md"
+  },
+  "panel": {
+    "title": "并行调度",
+    "empty": "还没有记录到工具调用批次。",
+    "parallel": "并行",
+    "serial": "串行",
+    "group": "组",
+    "elapsed": "耗时",
+    "calls": "次调用",
+    "safe": "只读，可并行",
+    "unsafe": "有副作用，等待并行池"
+  }
+}

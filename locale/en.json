@@ -1,0 +1,18 @@
+{
+  "meta": {
+    "title": "Parallel tools",
+    "description": "Runs read-only pwsh, grep and glob calls concurrently instead of one after another, and shows how each tool batch was scheduled. Click the dot at the right of the session title to open the batch panel; a red dot means a call in a batch failed.",
+    "detail": "docs/DETAIL.md"
+  },
+  "panel": {
+    "title": "Parallel scheduling",
+    "empty": "No tool batch recorded yet.",
+    "parallel": "Parallel",
+    "serial": "Serial",
+    "group": "Group",
+    "elapsed": "Elapsed",
+    "calls": "calls",
+    "safe": "Read-only, runs in parallel",
+    "unsafe": "Has side effects, waits for the pool"
+  }
+}

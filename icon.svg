@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" role="img" aria-label="Parallel tool calls">
+  <circle cx="8.5" cy="18" r="3" fill="#3fa9f5"/>
+  <path d="M13 10.5H27" fill="none" stroke="#1f7fd0" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M13 18H27" fill="none" stroke="#3fa9f5" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M13 25.5H27" fill="none" stroke="#7fd4ff" stroke-width="2.6" stroke-linecap="round"/>
+</svg>

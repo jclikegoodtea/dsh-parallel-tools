@@ -1,0 +1,3 @@
+- insert:
+    - id: parallel-tools
+      name: 'dsh-parallel-tools'

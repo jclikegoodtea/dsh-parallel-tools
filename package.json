@@ -1,9 +1,18 @@
 {
   "name": "dsh-parallel-tools",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "Run read-only DSH tool calls concurrently, and inspect how each tool batch was scheduled",
   "license": "MIT",
+  "author": "JClikeGoodTea",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jclikegoodtea/dsh-parallel-tools.git"
+  },
+  "homepage": "https://github.com/jclikegoodtea/dsh-parallel-tools#readme",
+  "bugs": {
+    "url": "https://github.com/jclikegoodtea/dsh-parallel-tools/issues"
+  },
   "keywords": [
     "dsh",
     "dsh-plugin",

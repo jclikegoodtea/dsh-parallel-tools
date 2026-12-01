@@ -324,16 +324,36 @@ export function apply(ctx, config = {}) {
   // 所以「清除」也走 GET + 查询参数，而不是 POST。
   // webServer 是可选的：没有它（如 headless profile）只丢面板，并行分类照常生效。
   if (panelStats && typeof ctx.inject === 'function') {
-    ctx.inject(['webServer'], (http) => {
+    // 面板数据能暴露「你敲过哪些命令」，所以必须过宿主的浏览器认证：
+    // 认证入口就是客户端连接服务在 /api 上用的那一套（Host/Origin 围栏 + 会话 Cookie），
+    // 没通过的一律 401/403，避免同机其他进程或局域网客户端读走命令摘要、或把诊断清空。
+    ctx.inject(['webServer', 'connection'], (http) => {
       const webServer = http.webServer
+      const connection = http.connection
       if (webServer === undefined || typeof webServer.register !== 'function') {
         ctx.logger?.warn?.('parallel-tools: webServer 不可用，面板数据路由未注册（并行分类仍生效）')
+        return
+      }
+      if (connection === undefined || typeof connection.requestRejection !== 'function') {
+        // 没有认证能力就宁可不提供面板，也不裸奔一个可读可清的诊断接口。
+        ctx.logger?.warn?.('parallel-tools: connection 认证服务不可用，面板数据路由不注册（并行分类仍生效）')
         return
       }
       ctx.effect(() => webServer.register({
         kind: 'exact',
         path: '/dsh-parallel-tools/api/batches',
         resource: async (request) => {
+          const rejection = connection.requestRejection(request)
+          if (rejection !== undefined) {
+            return new Response(rejection === 403 ? 'forbidden' : 'unauthorized', {
+              status: rejection,
+              headers: {
+                'content-type': 'text/plain; charset=utf-8',
+                'cache-control': 'no-store',
+              },
+            })
+          }
+
           let clear = 'none'
           try {
             const url = new URL(request.url, 'http://localhost')
@@ -375,7 +395,7 @@ export function apply(ctx, config = {}) {
           })
         },
       }), 'parallel-tools: batches route')
-      ctx.logger?.info?.('parallel-tools: 批次路由已注册 /dsh-parallel-tools/api/batches')
+      ctx.logger?.info?.('parallel-tools: 批次路由已注册 /dsh-parallel-tools/api/batches（需宿主浏览器认证）')
     })
   } else if (!panelStats) {
     ctx.logger?.info?.('parallel-tools: panelStats=false，跳过批次统计与面板路由（并行分类照常生效）')

@@ -29,6 +29,7 @@ function makeCtx(executeImpl, nativeDefs = {}, options = {}) {
   const cleanups = []
   const routes = new Map()
   const withWebServer = options.withWebServer !== false
+  const withConnection = options.withConnection !== false
 
   // nativeDefs: { 工具名: isConcurrencySafe 函数 }，模拟原生已声明的工具（如 read）
   // 目标工具（pwsh/grep/glob）在真实环境里是没有 isConcurrencySafe 的普通定义，
@@ -47,8 +48,15 @@ function makeCtx(executeImpl, nativeDefs = {}, options = {}) {
     execute: executeImpl,
   }
 
+  // 模拟宿主的认证服务：requestRejection 读这一格，undefined=已认证，401/403=拒绝。
+  const connection = {
+    rejection: options.rejection ?? (options.unauthorized ? 401 : undefined),
+    requestRejection() { return this.rejection },
+  }
+
   const ctx = {
     tools,
+    connection,
     logger: { info() {}, warn() {}, error() {} },
     webServer: {
       register(route) {
@@ -63,14 +71,17 @@ function makeCtx(executeImpl, nativeDefs = {}, options = {}) {
     },
     get(name) {
       if (name === 'webServer') return ctx.webServer
+      if (name === 'connection') return withConnection ? connection : undefined
       return undefined
     },
-    // 模拟 Cordis 的可选依赖注入：服务在就直接回调，不在就不调。
-    // withWebServer=false 时模拟 headless profile（没有 webServer 服务）。
+    // 模拟 Cordis 的可选依赖注入：依赖都在才回调，缺一个就不调。
+    // withWebServer=false 模拟 headless profile；withConnection=false 模拟没有认证服务。
     inject(names, cb) {
-      if (names.includes('webServer') && withWebServer) {
-        cb({ webServer: ctx.webServer })
-      }
+      const wantsWeb = names.includes('webServer')
+      const wantsConnection = names.includes('connection')
+      if (wantsWeb && !withWebServer) return
+      if (wantsConnection && !withConnection) return
+      cb({ webServer: ctx.webServer, connection })
     },
     disposeAll() {
       for (const c of cleanups.reverse()) {
@@ -82,11 +93,14 @@ function makeCtx(executeImpl, nativeDefs = {}, options = {}) {
   return ctx
 }
 
-async function readRoute(ctx, query = '') {
+async function fetchRoute(ctx, query = '') {
   const route = ctx.routes.get('/dsh-parallel-tools/api/batches')
   if (!route) throw new Error('路由未注册')
-  const res = await route.resource(new Request('http://localhost' + route.path + query))
-  return await res.json()
+  return route.resource(new Request('http://localhost' + route.path + query))
+}
+
+async function readRoute(ctx, query = '') {
+  return await (await fetchRoute(ctx, query)).json()
 }
 
 // ── 用例 1：全部成功 ──────────────────────────────────────────────
@@ -449,6 +463,86 @@ async function readRoute(ctx, query = '') {
   ctx.disposeAll()
   check('dispose 后 executable 复原', ctx.tools.executable === executableBefore, true)
   check('dispose 后 execute 复原', ctx.tools.execute === executeBefore, true)
+}
+
+// ── 用例 13：未认证的客户端读不到批次（命令摘要也不再泄露）────────
+{
+  const ctx = makeCtx(
+    async (input) => ({
+      results: input.calls.map((c) => ({ callId: c.id, result: { isError: false } })),
+      additionalContexts: [],
+      concluded: false,
+    }),
+    {},
+    { unauthorized: true },
+  )
+  apply(ctx, {})
+  await ctx.tools.execute({
+    calls: [{ id: 'a', name: 'pwsh', arguments: JSON.stringify({ command: 'Get-Secret-Thing' }) }],
+  })
+  const res = await fetchRoute(ctx)
+  const text = await res.text()
+  check('未认证读取状态码 401', res.status, 401)
+  check('未认证响应体不含命令摘要', text.includes('Get-Secret-Thing'), false)
+  check('未认证响应体不含 batches 字段', text.includes('"batches"'), false)
+  check('未认证时 cache-control 为 no-store', res.headers.get('cache-control'), 'no-store')
+  ctx.disposeAll()
+}
+
+// ── 用例 14：未认证的客户端清不掉诊断 ──────────────────────────
+{
+  const ctx = makeCtx(async (input) => ({
+    results: input.calls.map((c) => ({
+      callId: c.id,
+      result: { isError: true, content: [{ type: 'text', text: 'boom' }] },
+    })),
+    additionalContexts: [],
+    concluded: false,
+  }))
+  apply(ctx, {})
+  await ctx.tools.execute({
+    calls: [{ id: 'a', name: 'pwsh', arguments: JSON.stringify({ command: 'bad-command' }) }],
+  })
+  const before = (await readRoute(ctx)).failureCount
+  check('清空前确有失败记录', before > 0, true)
+
+  ctx.connection.rejection = 401
+  const denied = await fetchRoute(ctx, '?clear=errors')
+  check('未认证清除被拒', denied.status, 401)
+
+  ctx.connection.rejection = undefined
+  const after = (await readRoute(ctx)).failureCount
+  check('未认证的 clear=errors 未生效', after, before)
+  ctx.disposeAll()
+}
+
+// ── 用例 15：Host/Origin 围栏失败给 403 ────────────────────────
+{
+  const ctx = makeCtx(
+    async () => ({ results: [], additionalContexts: [], concluded: false }),
+    {},
+    { rejection: 403 },
+  )
+  apply(ctx, {})
+  const res = await fetchRoute(ctx)
+  const text = await res.text()
+  check('围栏拒绝状态码 403', res.status, 403)
+  check('围栏拒绝返回 forbidden', text, 'forbidden')
+  ctx.disposeAll()
+}
+
+// ── 用例 16：没有认证服务时宁可不注册路由 ──────────────────────
+{
+  const ctx = makeCtx(
+    async () => ({ results: [], additionalContexts: [], concluded: false }),
+    {},
+    { withConnection: false },
+  )
+  apply(ctx, {})
+  check('无 connection 时不注册路由', ctx.routes.has('/dsh-parallel-tools/api/batches'), false)
+  const def = ctx.tools.executable('pwsh')
+  check('无 connection 时 pwsh 仍有并发分类', typeof def?.isConcurrencySafe, 'function')
+  ctx.disposeAll()
 }
 
 console.log(`\n通过 ${pass} / ${pass + fail}`)

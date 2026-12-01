@@ -131,6 +131,7 @@ $ErrorActionPreference = (Get-Item x)  # 子表达式
 GET /dsh-parallel-tools/api/batches
 ```
 
+**这个路由要过宿主的浏览器认证。** 它复用 DSH 客户端连接服务的那套校验（Host/Origin 围栏 + 浏览器会话 Cookie）：没有有效会话的请求一律 `401`，Host/Origin 对不上的 `403`，响应体只有 `unauthorized` / `forbidden`，不泄露任何批次内容；`?clear=` 这类会改状态的参数同样受保护。也就是说，只有用 `dsh web` 打印的 URL 打开过页面的浏览器能读到批次，同机其他进程、局域网里的其他设备都读不到、也清不掉。没有 `connection` 服务的环境不注册这个路由（面板不出现，并行照常）。
 | 参数 | 作用 |
 |---|---|
 | （无） | 读取当前快照 |
@@ -187,7 +188,7 @@ GET /dsh-parallel-tools/api/batches
 
 ```powershell
 node lib/classify.test.mjs   # 只读判定：104 项
-node index.test.mjs          # 批次记录、错误归集、面板路由：56 项
+node index.test.mjs          # 批次记录、错误归集、面板路由与认证：67 项
 ```
 
 两套都是零依赖的 `node:test` 风格脚本，直接跑。

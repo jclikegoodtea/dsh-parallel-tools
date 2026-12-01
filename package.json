@@ -1,6 +1,6 @@
 {
   "name": "dsh-parallel-tools",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "description": "Run read-only DSH tool calls concurrently, and inspect how each tool batch was scheduled",
   "license": "MIT",

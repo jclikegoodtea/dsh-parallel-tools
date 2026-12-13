@@ -10,10 +10,12 @@
  *   - 声明且返回 true → 进入 parallel 池，上限 maxParallelToolCalls（默认 10）
  *   - 一个 exclusive 调用会切断并行组
  *
- * 切入点：ToolExecutionPipeline 构造时缓存 `this.tools = ctx.tools`（同一对象引用），
- * `get()` 调用 `this.tools.executable(name, scope, toolSet)`。因此在 ctx.tools 实例
- * 上遮蔽 `executable`/`get` 即时生效，不替换官方执行器、不重注册工具、
- * 不丢失沙箱与审批语义。
+ * 切入点（DSH 0.3.0）：`ToolExecutionPipeline.executionMode()` 调
+ * `source.get(name, agent, toolStep)` → `ToolEntries.get()`，返回的是**注册时那个
+ * 定义对象本身**，然后读它上面的 `isConcurrencySafe`。因此本插件**就地**给定义对象
+ * 补这个方法：不换对象、不重注册、不丢沙箱与审批语义，`ctx.tools.get(x) === 定义`
+ * 这类同一性判断也照旧成立（官方多处靠它判断工具是否由自己挂载）。
+ * 0.2.x 的 `ctx.tools.executable()` 在 0.3.0 已移除。
  *
  * 安全约定：任何异常一律降级为「串行」，插件故障绝不把写操作放进并发池。
  */
@@ -28,29 +30,6 @@ const DEFAULT_TARGETS = ['pwsh', 'grep', 'glob']
 
 /** 保留的批次数上限。 */
 const MAX_BATCHES = 100
-
-/**
- * 给工具定义叠加并发分类。已有声明的定义保持原样（尊重上游意图）。
- * @param {any} definition
- * @param {string} toolName
- * @param {Set<string>} targets
- */
-function classify(definition, toolName, targets) {
-  if (!definition || typeof definition !== 'object') return definition
-  if (!targets.has(toolName)) return definition
-  if (typeof definition.isConcurrencySafe === 'function') return definition
-
-  return {
-    ...definition,
-    isConcurrencySafe(args) {
-      try {
-        return isParallelSafe(toolName, args) === true
-      } catch {
-        return false
-      }
-    },
-  }
-}
 
 /**
  * 按 pipeline 的真实语义把一批调用分组。
@@ -91,29 +70,79 @@ export function apply(ctx, config = {}) {
   const batches = []
 
   // ── 1. 并发分类 ────────────────────────────────────────────────
-  // 只覆盖 `executable`：ToolExecutionPipeline 构造时缓存 this.tools = ctx.tools，
-  // 其 get()/resolveExecution() 只调 `this.tools.executable(...)`，那是唯一的分类入口。
+  // 调度器只读「定义对象上的 isConcurrencySafe」（resolveExecution → ToolEntries.get
+  // 返回注册时那个对象），所以就地补属性最稳：不换对象，同一性判断不受影响。
   // 不能覆盖 `tools.get`：官方多处用 `ctx.tools.get(...) === 某工具对象` 做同一性判断
   // （dsh-tool-skill 的 skills 快照、dsh-tool-subagent 的可见性、subagent-control 的提示），
   // 返回新对象会让那些判断恒为 false，功能被静默关掉。
   const tools = ctx.tools
-  if (!tools || typeof tools.executable !== 'function') {
-    ctx.logger?.warn?.('parallel-tools: 并行能力未生效 —— ctx.tools.executable 不可用（DSH 内部实现可能已变）')
+  if (!tools || typeof tools.get !== 'function') {
+    ctx.logger?.warn?.('parallel-tools: 并行能力未生效 —— ctx.tools.get 不可用（DSH 内部实现可能已变）')
     return
   }
 
-  const originalExecutable = tools.executable
-  /** 未经我们分类的原始取法，供批次统计如实反映原生声明。 */
-  const originalGet = typeof tools.get === 'function' ? tools.get : undefined
+  /** 我们装上去的分类函数：定义对象 → 函数。用于如实标记与卸载时还原。 */
+  const applied = new Map()
 
-  tools.executable = function patchedExecutable(toolName, scope, toolSet) {
-    const definition = originalExecutable.call(this, toolName, scope, toolSet)
-    return classify(definition, toolName, targets)
+  /**
+   * 就地给一个工具定义补并分类（已有声明的不动）。
+   * @param {any} definition
+   * @returns {any} 同一个定义对象
+   */
+  const classifyInPlace = (definition) => {
+    if (!definition || typeof definition !== 'object') return definition
+    if (!targets.has(definition.name)) return definition
+    if (applied.has(definition)) return definition
+    if (typeof definition.isConcurrencySafe === 'function') return definition
+    const classifyArgs = (args) => {
+      try {
+        return isParallelSafe(definition.name, args) === true
+      } catch {
+        return false
+      }
+    }
+    try {
+      Object.defineProperty(definition, 'isConcurrencySafe', {
+        value: classifyArgs,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      })
+      applied.set(definition, classifyArgs)
+    } catch {
+      // 定义被冻住就按原样（串行）——与调度器的 fail-closed 一致
+    }
+    return definition
+  }
+
+  /**
+   * 解析一个工具定义并（必要时）补分类。
+   * 未挂载、根未就绪、合并冲突都当「没有」，绝不把异常抛进调度。
+   * @param {string} toolName
+   * @param {any} scope
+   * @returns {any} 定义对象或 undefined
+   */
+  const classifyByName = (toolName, scope) => {
+    try {
+      return classifyInPlace(tools.get(toolName, scope))
+    } catch {
+      return undefined
+    }
+  }
+
+  // 先扫一遍已注册的工具：panelStats=false、或调度入口变化时，分类照样生效。
+  try {
+    for (const definition of tools.getAll?.() ?? []) classifyInPlace(definition)
+  } catch {
+    // 根未就绪就算了，批次入口还会再补
   }
 
   ctx.effect(() => () => {
-    tools.executable = originalExecutable
-  }, 'parallel-tools: restore tool resolution')
+    for (const [definition, fn] of applied) {
+      if (definition.isConcurrencySafe === fn) delete definition.isConcurrencySafe
+    }
+    applied.clear()
+  }, 'parallel-tools: restore tool classification')
 
   /**
    * 记录用的判定：这个工具这一次调用到底能不能并行。
@@ -128,15 +157,13 @@ export function apply(ctx, config = {}) {
    * @param {string} toolName
    * @param {unknown} parsed
    * @param {any} scope
-   * @param {any} toolSet
    * @returns {boolean}
    */
-  const resolveSafe = (toolName, parsed, scope, toolSet) => {
+  const resolveSafe = (toolName, parsed, scope) => {
     try {
       if (targets.has(toolName)) return isParallelSafe(toolName, parsed) === true
 
-      // 非目标工具：查原生声明（用未被我们遮蔽过的原始取法定definition）
-      const definition = (originalGet ?? originalExecutable).call(tools, toolName, scope, toolSet)
+      const definition = tools.get(toolName, scope)
       if (typeof definition?.isConcurrencySafe !== 'function') return false
       return definition.isConcurrencySafe(parsed) === true
     } catch {
@@ -146,9 +173,9 @@ export function apply(ctx, config = {}) {
   }
 
   // ── 2. 批次观测 ────────────────────────────────────────────────
-  // 只服务面板指示灯，与并发分类无关。独立开关是为了：万一 execute 的调用
-  // 签名变了，可以只关统计、保住并行。
-  if (panelStats && typeof tools.execute === 'function') {
+  // 顺路也是补分类的时机：本批要跑的目标工具在交给调度器之前先补上分类。
+  // panelStats 只控「记不记录、有没有面板」，并行分类永远生效。
+  if (typeof tools.execute === 'function') {
     const originalExecute = tools.execute
 
     /**
@@ -269,7 +296,10 @@ export function apply(ctx, config = {}) {
       const calls = Array.isArray(input?.calls) ? input.calls : []
       const startedAt = Date.now()
       const scope = input?.agent
-      const toolSet = input?.toolSet
+
+      // 先补分类再调度：executionMode() 在 prepare 前后各读一次定义，
+      // 那时定义对象上已经有我们的判定。
+      for (const call of calls) classifyByName(String(call.name ?? '?'), scope)
 
       const observed = calls.map((call) => {
         // arguments 可能是 JSON 字符串，也可能已是对象（不同调用路径不同）
@@ -287,8 +317,10 @@ export function apply(ctx, config = {}) {
         }
         const name = String(call.name ?? '?')
         // 如实反映调度器判定：目标工具走白名单，其他工具问原生声明
-        const safe = resolveSafe(name, parsed, scope, toolSet)
-        const patched = targets.has(name)
+        const safe = resolveSafe(name, parsed, scope)
+        const resolved = classifyByName(name, scope)
+        // patched=true 表示这层并发安全是我们补的，false 表示工具原生就有（或原生就没有）
+        const patched = resolved !== undefined && applied.has(resolved)
         // 只保留命令首行摘要，便于核对分类依据；不落完整输出
         let preview
         if (parsed && typeof parsed === 'object') {
@@ -299,11 +331,12 @@ export function apply(ctx, config = {}) {
           callId: call.id !== undefined ? String(call.id) : undefined,
           name,
           safe,
-          // patched=true 表示这层并发安全是我们补的，false 表示工具原生就有（或原生就没有）
           patched,
           preview,
         }
       })
+
+      if (!panelStats) return originalExecute.call(this, input)
 
       try {
         const outcome = await originalExecute.call(this, input)
@@ -325,35 +358,22 @@ export function apply(ctx, config = {}) {
   // webServer 是可选的：没有它（如 headless profile）只丢面板，并行分类照常生效。
   if (panelStats && typeof ctx.inject === 'function') {
     // 面板数据能暴露「你敲过哪些命令」，所以必须过宿主的浏览器认证：
-    // 认证入口就是客户端连接服务在 /api 上用的那一套（Host/Origin 围栏 + 会话 Cookie），
-    // 没通过的一律 401/403，避免同机其他进程或局域网客户端读走命令摘要、或把诊断清空。
-    ctx.inject(['webServer', 'connection'], (http) => {
+    // 路由声明 `auth: 'required'`，由宿主 HTTP 载体在派发前完成准入
+    // （来源围栏 + 会话 Cookie），没通过的一律 401/403，避免同机其他进程或局域网
+    // 客户端读走命令摘要、或把诊断清空；插件自己不再做认证。
+    ctx.inject(['webServer'], (http) => {
       const webServer = http.webServer
-      const connection = http.connection
       if (webServer === undefined || typeof webServer.register !== 'function') {
         ctx.logger?.warn?.('parallel-tools: webServer 不可用，面板数据路由未注册（并行分类仍生效）')
-        return
-      }
-      if (connection === undefined || typeof connection.requestRejection !== 'function') {
-        // 没有认证能力就宁可不提供面板，也不裸奔一个可读可清的诊断接口。
-        ctx.logger?.warn?.('parallel-tools: connection 认证服务不可用，面板数据路由不注册（并行分类仍生效）')
         return
       }
       ctx.effect(() => webServer.register({
         kind: 'exact',
         path: '/dsh-parallel-tools/api/batches',
+        // 宿主对 `required` 的默认就是「必须有 live Peer」；显式写出来，让这条
+        // 能读命令摘要、能清诊断的接口其准入口径在代码里看得见。
+        auth: 'required',
         resource: async (request) => {
-          const rejection = connection.requestRejection(request)
-          if (rejection !== undefined) {
-            return new Response(rejection === 403 ? 'forbidden' : 'unauthorized', {
-              status: rejection,
-              headers: {
-                'content-type': 'text/plain; charset=utf-8',
-                'cache-control': 'no-store',
-              },
-            })
-          }
-
           let clear = 'none'
           try {
             const url = new URL(request.url, 'http://localhost')
@@ -395,10 +415,10 @@ export function apply(ctx, config = {}) {
           })
         },
       }), 'parallel-tools: batches route')
-      ctx.logger?.info?.('parallel-tools: 批次路由已注册 /dsh-parallel-tools/api/batches（需宿主浏览器认证）')
+      ctx.logger?.info?.('parallel-tools: 批次路由已注册 /dsh-parallel-tools/api/batches（auth: required）')
     })
   } else if (!panelStats) {
-    ctx.logger?.info?.('parallel-tools: panelStats=false，跳过批次统计与面板路由（并行分类照常生效）')
+    ctx.logger?.info?.('parallel-tools: panelStats=false，跳过面板与批次统计（并行分类照常生效）')
   }
 
   ctx.logger?.info?.(

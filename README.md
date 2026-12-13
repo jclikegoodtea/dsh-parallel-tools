@@ -10,19 +10,23 @@ DSH 的调度器只认工具定义上的 `isConcurrencySafe`：声明了就进�
 
 ## ⚠️ 这是一个猴补丁，请先读这一节
 
-插件没有替换执行器、没有重新注册工具，而是**在 `ctx.tools` 实例上遮蔽了 `executable` 方法**——调度器每取一次工具都会经过它。
+插件没有替换执行器、没有重新注册工具，也没有换掉工具定义对象：它**就地往工具定义上补 `isConcurrencySafe`**。
+
+DSH 0.3.0 的调度器这样拿判定：`ToolExecutionPipeline.executionMode()` → `source.get(name, agent, toolStep)` → `ToolEntries.get()`，返回的是注册时那个定义对象本身，然后读它上面的 `isConcurrencySafe`。所以只要改写同一个对象上的属性，调度器下一次读就看到；`ctx.tools.get(x) === 定义` 这类同一性判断也不受影响（官方多处靠它判断工具是否由自己挂载，换成包装对象会把那些功能静默关掉）。
+
+补分类的时机有两处：插件加载时扫一遍已注册的定义，以及每一批调用进入调度器之前按批补一次。
 
 后果是：**DSH 内部实现一旦变动，本插件会静默失效**。
 
 - 症状：并行悄悄变回串行，**不报错、不崩溃、面板照常显示**。
-- 原因：`executable` 的调用方式、签名或所在对象被改动后，补的分类不再进入调度路径。
+- 原因：调度器不再从定义对象上读 `isConcurrencySafe`（或改从别的入口解析定义）后，补的分类不再进入调度路径。
 - 这是设计取舍：宁可失效也不能把写操作塞进并行池，所以任何异常一律降级为串行。
 
 **怎么确认它还在工作：**
 
 1. 看宿主日志有没有这两行：
    - 正常：`parallel-tools: 已为 [pwsh, grep, glob] 补并发分类（只读放行、写操作串行）`
-   - 失效：`parallel-tools: 并行能力未生效 —— ctx.tools.executable 不可用（DSH 内部实现可能已变）`
+   - 失效：`parallel-tools: 并行能力未生效 —— ctx.tools.get 不可用（DSH 内部实现可能已变）`
 2. 点开面板，看调用条目右侧标的是 `补并行`（本插件补的）还是 `并行`（工具原生声明的）。如果只读命令一条都不带 `补并行`，就是没生效。
 3. 直接看接口：`curl http://127.0.0.1:<端口>/dsh-parallel-tools/api/batches`，`targets` 为空或批次里 `patched` 全为 false，说明没接上。
 
@@ -131,7 +135,9 @@ $ErrorActionPreference = (Get-Item x)  # 子表达式
 GET /dsh-parallel-tools/api/batches
 ```
 
-**这个路由要过宿主的浏览器认证。** 它复用 DSH 客户端连接服务的那套校验（Host/Origin 围栏 + 浏览器会话 Cookie）：没有有效会话的请求一律 `401`，Host/Origin 对不上的 `403`，响应体只有 `unauthorized` / `forbidden`，不泄露任何批次内容；`?clear=` 这类会改状态的参数同样受保护。也就是说，只有用 `dsh web` 打印的 URL 打开过页面的浏览器能读到批次，同机其他进程、局域网里的其他设备都读不到、也清不掉。没有 `connection` 服务的环境不注册这个路由（面板不出现，并行照常）。
+**这个路由要过宿主的浏览器认证。** 路由声明 `auth: 'required'`，准入由 DSH 的 HTTP 载体在派发前完成（Host/Origin 来源围栏 + 浏览器会话 Cookie）：没有有效会话的请求一律 `401`，来源对不上的 `403`，插件自己不做认证、也读不到未准入的请求；`?clear=` 这类会改状态的参数同样受保护。也就是说，只有用 `dsh web` 打印的 URL 打开过页面的浏览器能读到批次，同机其他进程、局域网里的其他设备都读不到、也清不掉。
+
+> **2026-12-13 适配 DSH 0.3.0-rc.1**：DSH 自 0.2.2-rc.2 起移除 `connection.requestRejection`（指南 `v0.2.2-rc.2/connection-page-peer`），认证改由 `webServer.register({ auth })` 承担。旧版在这里发现拿不到 `requestRejection` 就直接放弃注册，面板因此整块不出现；现在插件只依赖 `webServer`。
 | 参数 | 作用 |
 |---|---|
 | （无） | 读取当前快照 |
@@ -171,7 +177,7 @@ GET /dsh-parallel-tools/api/batches
 
 | 项 | 范围 |
 |---|---|
-| DSH | `>=0.2.2-rc.1 <0.3.0`（`package.json` 的 `engines.dsh`） |
+| DSH | `^0.3.0-rc.1`（`package.json` 的 `engines.dsh`，0.3.x 通用；0.2.x 请用 0.1.2） |
 | 环境 | 只要 Host 侧有 `tools` 服务即可；没有 `webServer` 的 headless 环境照样并行，只是没有面板 |
 | 平台 | 判定逻辑分 PowerShell（`pwsh`）与通用两类，Windows 上实测 |
 
@@ -188,7 +194,7 @@ GET /dsh-parallel-tools/api/batches
 
 ```powershell
 node lib/classify.test.mjs   # 只读判定：104 项
-node index.test.mjs          # 批次记录、错误归集、面板路由与认证：67 项
+node index.test.mjs          # 批次记录、错误归集、面板路由与认证：68 项
 ```
 
 两套都是零依赖的 `node:test` 风格脚本，直接跑。

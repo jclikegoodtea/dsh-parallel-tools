@@ -25,8 +25,13 @@ export const name = 'parallel-tools'
 /** 只硬依赖 tools；webServer 走 ctx.inject，缺了只丢面板。 */
 export const inject = ['tools']
 
-/** 默认补分类的工具名。 */
-const DEFAULT_TARGETS = ['pwsh', 'grep', 'glob']
+/**
+ * 默认只补 pwsh。
+ * DSH 0.4 起 read/read_image/glob/grep 等已原生声明 isConcurrencySafe，无需再补；
+ * 这里只在批次里按 agent scope 能解析到 pwsh 时才就地补分类，因此 PTC 根
+ * （只向模型暴露 run_code）下不会触碰 pwsh。
+ */
+const DEFAULT_TARGETS = ['pwsh']
 
 /** 保留的批次数上限。 */
 const MAX_BATCHES = 100
@@ -130,12 +135,9 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  // 先扫一遍已注册的工具：panelStats=false、或调度入口变化时，分类照样生效。
-  try {
-    for (const definition of tools.getAll?.() ?? []) classifyInPlace(definition)
-  } catch {
-    // 根未就绪就算了，批次入口还会再补
-  }
+  // 不做无 scope 的加载时扫描：PTC 根只暴露 run_code，只有按批次里的 agent scope
+  // 能解析到的 pwsh（原生执行根）才会被补分类。panelStats=false 时下面的批次入口
+  // 依然会补分类，不影响并行。
 
   ctx.effect(() => () => {
     for (const [definition, fn] of applied) {
@@ -148,22 +150,19 @@ export function apply(ctx, config = {}) {
    * 记录用的判定：这个工具这一次调用到底能不能并行。
    *
    * 与「我们补分类」不同——这里要如实反映**调度器实际会怎么判**：
-   *   - 目标工具（pwsh/grep/glob）：用我们的白名单判定
-   *   - 其他工具（read/edit/subagent…）：问它自己的原生 isConcurrencySafe
+   *   - 目标工具（默认只有 pwsh）在 classifyByName 后已带分类；
+   *   - 其他工具（read/edit/subagent…）沿用原生 isConcurrencySafe。
+   *   统一读定义对象上的判定，与调度器保持一致。
    *
    * 早先只判目标工具，把原生已声明并发安全的 read 记成 safe:false，
    * 面板显示与真实调度不符（芊芊 2026-11-12 指出，已核实）。
    *
-   * @param {string} toolName
+   * @param {any} definition 已解析出的工具定义
    * @param {unknown} parsed
-   * @param {any} scope
    * @returns {boolean}
-   */
-  const resolveSafe = (toolName, parsed, scope) => {
+    */
+  const resolveSafe = (definition, parsed) => {
     try {
-      if (targets.has(toolName)) return isParallelSafe(toolName, parsed) === true
-
-      const definition = tools.get(toolName, scope)
       if (typeof definition?.isConcurrencySafe !== 'function') return false
       return definition.isConcurrencySafe(parsed) === true
     } catch {
@@ -316,9 +315,9 @@ export function apply(ctx, config = {}) {
           parsed = undefined
         }
         const name = String(call.name ?? '?')
-        // 如实反映调度器判定：目标工具走白名单，其他工具问原生声明
-        const safe = resolveSafe(name, parsed, scope)
         const resolved = classifyByName(name, scope)
+        // 如实反映调度器判定：目标工具已就地补分类，其他工具沿用原生声明
+        const safe = resolveSafe(resolved, parsed)
         // patched=true 表示这层并发安全是我们补的，false 表示工具原生就有（或原生就没有）
         const patched = resolved !== undefined && applied.has(resolved)
         // 只保留命令首行摘要，便于核对分类依据；不落完整输出

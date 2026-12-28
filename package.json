@@ -1,8 +1,8 @@
 {
   "name": "dsh-parallel-tools",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "type": "module",
-  "description": "Run read-only DSH tool calls concurrently, and inspect how each tool batch was scheduled",
+  "description": "Run read-only pwsh calls concurrently in non-PTC DSH sessions, and inspect how each tool batch was scheduled",
   "license": "MIT",
   "author": "JClikeGoodTea",
   "repository": {
@@ -21,7 +21,7 @@
     "concurrency"
   ],
   "engines": {
-    "dsh": "^0.3.0-rc.1"
+    "dsh": "^0.3.0-rc.1 || ^0.4.0-rc.1"
   },
   "exports": {
     ".": "./index.js",

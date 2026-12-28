@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Parallel tools",
-    "description": "Runs read-only pwsh, grep and glob calls concurrently instead of one after another, and shows how each tool batch was scheduled. Click the dot at the right of the session title to open the batch panel; a red dot means a call in a batch failed.",
+    "description": "Runs read-only pwsh calls concurrently in non-PTC (native-root) sessions instead of one after another, and shows how each tool batch was scheduled; grep, glob and read rely on native DSH declarations. Click the dot at the right of the session title to open the batch panel; a red dot means a call in a batch failed.",
     "detail": "docs/DETAIL.md"
   },
   "panel": {

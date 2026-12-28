@@ -1,10 +1,10 @@
 # dsh-parallel-tools
 
-让 DSH 的**只读工具调用真正并行执行**，并把每一批调用的调度结构展示出来。
+让原生执行根（非 PTC）会话里的**只读 `pwsh` 调用真正并行执行**，并把每一批调用的调度结构展示出来。
 
-DSH 的调度器只认工具定义上的 `isConcurrencySafe`：声明了就进并行池，没声明就独占，而且一条独占调用会切断它后面的整组并行。`pwsh`、`grep`、`glob` 这三个工具没有声明，所以「多条只读命令串着跑」不是模型懒，是工具没报并发安全。
+DSH 的调度器只认工具定义上的 `isConcurrencySafe`：声明了就进并行池，没声明就独占，而且一条独占调用会切断它后面的整组并行。DSH 0.4.0-rc.1 里 `grep`、`glob`、`read`、`read_image` 等已经原生声明并发安全，`pwsh` 仍未声明，所以「多条只读 PowerShell 命令串着跑」不是模型懒，是 `pwsh` 没报并发安全。
 
-本插件给它们补上这个声明（只读放行、其余串行），并在会话标题右侧放一个指示灯，点开可以看到每批调了几条、几路并行、哪些失败。
+本插件只给非 PTC 模式下的 `pwsh` 补上这个声明（只读放行、其余串行）；`grep`、`glob` 等其他工具不再列入默认目标，沿用官方原生声明。会话标题右侧有一个指示灯，点开可以看到每批调了几条、几路并行、哪些失败。
 
 ---
 
@@ -12,9 +12,9 @@ DSH 的调度器只认工具定义上的 `isConcurrencySafe`：声明了就进�
 
 插件没有替换执行器、没有重新注册工具，也没有换掉工具定义对象：它**就地往工具定义上补 `isConcurrencySafe`**。
 
-DSH 0.3.0 的调度器这样拿判定：`ToolExecutionPipeline.executionMode()` → `source.get(name, agent, toolStep)` → `ToolEntries.get()`，返回的是注册时那个定义对象本身，然后读它上面的 `isConcurrencySafe`。所以只要改写同一个对象上的属性，调度器下一次读就看到；`ctx.tools.get(x) === 定义` 这类同一性判断也不受影响（官方多处靠它判断工具是否由自己挂载，换成包装对象会把那些功能静默关掉）。
+DSH 0.3.0 与 0.4.0-rc.1 的调度器都这样拿判定：`ToolExecutionPipeline.executionMode()` → `source.get(name, agent, toolStep)` → 当前执行根返回的定义对象，然后读它上面的 `isConcurrencySafe`。所以只要改写同一个对象上的属性，调度器下一次读就看到；`ctx.tools.get(x) === 定义` 这类同一性判断也不受影响（官方多处靠它判断工具是否由自己挂载，换成包装对象会把那些功能静默关掉）。
 
-补分类的时机有两处：插件加载时扫一遍已注册的定义，以及每一批调用进入调度器之前按批补一次。
+补分类的时机只有一处：每一批调用进入调度器之前，按该批的 agent scope 解析工具定义并补一次。插件加载时不做无 scope 的全局扫描；PTC 根只暴露 `run_code`，按 scope 查不到 `pwsh`，所以 PTC 会话里不会给 `pwsh` 补分类。
 
 后果是：**DSH 内部实现一旦变动，本插件会静默失效**。
 
@@ -25,7 +25,7 @@ DSH 0.3.0 的调度器这样拿判定：`ToolExecutionPipeline.executionMode()` 
 **怎么确认它还在工作：**
 
 1. 看宿主日志有没有这两行：
-   - 正常：`parallel-tools: 已为 [pwsh, grep, glob] 补并发分类（只读放行、写操作串行）`
+   - 正常：`parallel-tools: 已为 [pwsh] 补并发分类（只读放行、写操作串行）`
    - 失效：`parallel-tools: 并行能力未生效 —— ctx.tools.get 不可用（DSH 内部实现可能已变）`
 2. 点开面板，看调用条目右侧标的是 `补并行`（本插件补的）还是 `并行`（工具原生声明的）。如果只读命令一条都不带 `补并行`，就是没生效。
 3. 直接看接口：`curl http://127.0.0.1:<端口>/dsh-parallel-tools/api/batches`，`targets` 为空或批次里 `patched` 全为 false，说明没接上。
@@ -56,7 +56,7 @@ dsh plugin --profile <profile 名> add D:\path\to\dsh-parallel-tools
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `targets` | `['pwsh', 'grep', 'glob']` | 要补并发分类的工具名 |
+| `targets` | `['pwsh']` | 要补并发分类的工具名；`grep`、`glob` 等已有官方原生声明，默认不再列入 |
 | `panelStats` | `true` | 是否记录批次并注册面板路由。设为 `false` 只关统计，**并行分类照常生效** |
 
 `panelStats: false` 是留给兼容性排查的：万一某个 DSH 版本的执行签名变了导致统计报错，可以先关掉统计、保住并行。
@@ -148,7 +148,7 @@ GET /dsh-parallel-tools/api/batches
 
 ```jsonc
 {
-  "targets": ["pwsh", "grep", "glob"],
+  "targets": ["pwsh"],
   "failureCount": 0,
   "batches": [{
     "at": 1794424927301,
@@ -169,7 +169,7 @@ GET /dsh-parallel-tools/api/batches
 }
 ```
 
-`safe` 不是只按三个目标工具算：目标工具走本插件的白名单，**其他工具会去问它自己的原生 `isConcurrencySafe`**，如实反映调度器的判定。
+`safe` 反映调度器的实际判定：目标 `pwsh` 用本插件补上的白名单判定，其他工具（以及已带原生声明的工具）直接读定义对象上的 `isConcurrencySafe`。
 
 清除操作走查询参数而不是 POST，是因为宿主的 `resource` 路由只接受 `GET`/`HEAD`。
 
@@ -177,16 +177,16 @@ GET /dsh-parallel-tools/api/batches
 
 | 项 | 范围 |
 |---|---|
-| DSH | `^0.3.0-rc.1`（`package.json` 的 `engines.dsh`，0.3.x 通用；0.2.x 请用 0.1.2） |
+| DSH | `^0.3.0-rc.1 \|\| ^0.4.0-rc.1`（`package.json` 的 `engines.dsh`，0.3.x 与 0.4.0-rc.1；0.2.x 请用 0.1.2）。2026-12-29 已对照 0.4.0-rc.1 源码并实机验证 `codex-lite` 下只读 `pwsh` 仍可并行；PTC 模式不补 `pwsh` |
 | 环境 | 只要 Host 侧有 `tools` 服务即可；没有 `webServer` 的 headless 环境照样并行，只是没有面板 |
-| 平台 | 判定逻辑分 PowerShell（`pwsh`）与通用两类，Windows 上实测 |
+| 平台 | 补分类只针对 PowerShell 的 `pwsh`，Windows 上实测；`grep`、`glob` 等由官方原生声明 |
 
 ## 已知限制
 
 - **猴补丁**：见开头那节，DSH 升级后请复查是否仍然生效。
 - 改 `index.js` / `lib/classify.js` 后**必须重启 DSH**；改 `client.js` 刷新页面即可（HMR）。
 - 面板最多显示最近 20 批，内存里留 100 批，重启清空，不落盘。
-- 不处理 PTC `run_code` 程序内部的调用编排。
+- 只对原生执行根（如 `codex-lite`、`standard`）的 `pwsh` 生效；PTC（`run_code`）根下不补 `pwsh`，其程序内部的调用编排也不处理。
 - 含 `Start-Sleep`、`Invoke-WebRequest` 这类命令一律按串行处理，这是刻意保守。
 - 只对 `targets` 里列出的工具生效；其他工具保持官方行为。
 
@@ -194,7 +194,7 @@ GET /dsh-parallel-tools/api/batches
 
 ```powershell
 node lib/classify.test.mjs   # 只读判定：104 项
-node index.test.mjs          # 批次记录、错误归集、面板路由与认证：68 项
+node index.test.mjs          # 批次记录、目标范围、PTC 隔离、面板路由与认证：75 项
 ```
 
 两套都是零依赖的 `node:test` 风格脚本，直接跑。

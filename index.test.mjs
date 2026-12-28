@@ -34,19 +34,25 @@ function makeCtx(executeImpl, nativeDefs = {}, options = {}) {
 
   // 定义对象按名唯一：`get()` 每次返回**同一个对象**，与 DSH 0.3.0 的 ToolEntries.get 一致
   // （调度器与插件读的是同一份，就地补分类才有效）。
-  // nativeDefs: { 工具名: isConcurrencySafe 函数 }，模拟原生已声明的工具（如 read）；
-  // 目标工具（pwsh/grep/glob）给没有 isConcurrencySafe 的最简定义，好观察插件补上的分类。
+  // nativeDefs: { 工具名: isConcurrencySafe 函数 }，模拟原生已声明的工具（如 read/grep/glob）；
+  // 目标工具（默认只有 pwsh）给没有 isConcurrencySafe 的最简定义，好观察插件补上的分类；
+  // 其他工具保留未声明状态，用来确认默认不会被本插件补分类。
   const targetNames = new Set(['pwsh', 'grep', 'glob', 'bash'])
   const definitions = new Map()
   for (const name of targetNames) definitions.set(name, { name, description: 'target tool' })
   for (const [name, fn] of Object.entries(nativeDefs)) definitions.set(name, { name, isConcurrencySafe: fn })
+  // 模拟 PTC 根：模型可见作用域里只暴露 run_code，查不到 pwsh（即使无 scope 的默认视图能看到）。
+  const hiddenForScope = options.hiddenForScope ?? {}
 
   const tools = {
-    get(name) {
+    get(name, scope) {
+      if (scope !== undefined && hiddenForScope[scope]?.includes(name)) return undefined
       return definitions.get(name)
     },
-    getAll() {
-      return [...definitions.values()]
+    getAll(scope) {
+      return [...definitions.values()].filter(
+        (definition) => !(scope !== undefined && hiddenForScope[scope]?.includes(definition.name)),
+      )
     },
     register(tool) {
       definitions.set(tool.name, tool)
@@ -402,7 +408,7 @@ async function readRoute(ctx, query = '') {
   const data = await readRoute(ctx)
   check('空闲时 batches 为空数组', data.batches, [])
   check('空闲时 failureCount=0', data.failureCount, 0)
-  check('空闲时仍返回 targets', Array.isArray(data.targets), true)
+  check('默认 targets 只有 pwsh', data.targets, ['pwsh'])
   ctx.disposeAll()
 }
 
@@ -435,6 +441,10 @@ async function readRoute(ctx, query = '') {
   }))
   const pwshBefore = ctx.tools.get('pwsh')
   apply(ctx, {})
+  check('加载时不做无 scope 扫描', pwshBefore.isConcurrencySafe, undefined)
+  await ctx.tools.execute({
+    calls: [{ id: 'p', name: 'pwsh', arguments: JSON.stringify({ command: 'Get-ChildItem' }) }],
+  })
   const pwshAfter = ctx.tools.get('pwsh')
   check('定义对象未被替换（同一性成立）', pwshAfter === pwshBefore, true)
   check('定义上补到了 isConcurrencySafe', typeof pwshAfter.isConcurrencySafe, 'function')
@@ -451,6 +461,9 @@ async function readRoute(ctx, query = '') {
   )
   const original = ctx.tools.get('pwsh').isConcurrencySafe
   apply(ctx, {})
+  await ctx.tools.execute({
+    calls: [{ id: 'p', name: 'pwsh', arguments: JSON.stringify({ command: 'Get-ChildItem' }) }],
+  })
   check('原生声明未被覆盖', ctx.tools.get('pwsh').isConcurrencySafe === original, true)
   ctx.disposeAll()
 }
@@ -460,6 +473,9 @@ async function readRoute(ctx, query = '') {
   const ctx = makeCtx(async () => ({ results: [], additionalContexts: [], concluded: false }))
   apply(ctx, { panelStats: false })
   check('panelStats=false 时不注册路由', ctx.routes.has('/dsh-parallel-tools/api/batches'), false)
+  await ctx.tools.execute({
+    calls: [{ id: 'p', name: 'pwsh', arguments: JSON.stringify({ command: 'Get-ChildItem' }) }],
+  })
   // 并行分类仍须生效：pwsh 只读命令拿到 isConcurrencySafe
   const def = ctx.tools.get('pwsh')
   check('panelStats=false 时 pwsh 仍有并发分类', typeof def?.isConcurrencySafe, 'function')
@@ -477,8 +493,11 @@ async function readRoute(ctx, query = '') {
   )
   apply(ctx, {})
   check('无 webServer 时不注册路由', ctx.routes.has('/dsh-parallel-tools/api/batches'), false)
-  const def = ctx.tools.get('grep')
-  check('无 webServer 时 grep 仍有并发分类', typeof def?.isConcurrencySafe, 'function')
+  await ctx.tools.execute({
+    calls: [{ id: 'p', name: 'pwsh', arguments: JSON.stringify({ command: 'Get-ChildItem' }) }],
+  })
+  const def = ctx.tools.get('pwsh')
+  check('无 webServer 时 pwsh 仍有并发分类', typeof def?.isConcurrencySafe, 'function')
   ctx.disposeAll()
 }
 
@@ -488,6 +507,9 @@ async function readRoute(ctx, query = '') {
   const executeBefore = ctx.tools.execute
   apply(ctx, {})
   check('apply 后 execute 已替换', ctx.tools.execute !== executeBefore, true)
+  await ctx.tools.execute({
+    calls: [{ id: 'p', name: 'pwsh', arguments: JSON.stringify({ command: 'Get-ChildItem' }) }],
+  })
   ctx.disposeAll()
   check('dispose 后 execute 复原', ctx.tools.execute === executeBefore, true)
   check('dispose 后补的分类被摘掉', ctx.tools.get('pwsh').isConcurrencySafe, undefined)
@@ -535,6 +557,53 @@ async function readRoute(ctx, query = '') {
   apply(ctx, {})
   check('未接 connection 时路由仍注册', ctx.routes.has('/dsh-parallel-tools/api/batches'), true)
   check('未接 connection 时批次读取仍可用', (await readRoute(ctx)).batches, [])
+  ctx.disposeAll()
+}
+
+// ── 用例 16：其他工具即使未原生声明，也不在默认目标内被补分类 ───
+{
+  const ctx = makeCtx(async (input) => ({
+    results: input.calls.map((c) => ({ callId: c.id, result: { isError: false } })),
+    additionalContexts: [],
+    concluded: false,
+  }))
+  apply(ctx, {})
+  await ctx.tools.execute({
+    calls: [
+      { id: 'p', name: 'pwsh', arguments: JSON.stringify({ command: 'Get-Date' }) },
+      { id: 'g', name: 'grep', arguments: JSON.stringify({ pattern: 'x' }) },
+      { id: 'l', name: 'glob', arguments: JSON.stringify({ pattern: '*.md' }) },
+      { id: 'b', name: 'bash', arguments: JSON.stringify({ command: 'ls' }) },
+    ],
+  })
+  check('默认只补 pwsh', ctx.tools.get('pwsh').isConcurrencySafe?.({ command: 'Get-Date' }), true)
+  check('grep 不被补分类', ctx.tools.get('grep').isConcurrencySafe, undefined)
+  check('glob 不被补分类', ctx.tools.get('glob').isConcurrencySafe, undefined)
+  check('bash 不被补分类', ctx.tools.get('bash').isConcurrencySafe, undefined)
+  ctx.disposeAll()
+}
+
+// ── 用例 17：PTC 作用域下不补 pwsh（只按 agent scope 解析到的目标补）──
+{
+  const ctx = makeCtx(
+    async (input) => ({
+      results: input.calls.map((c) => ({ callId: c.id, result: { isError: false } })),
+      additionalContexts: [],
+      concluded: false,
+    }),
+    {},
+    { hiddenForScope: { 'ptc-agent': ['pwsh'] } },
+  )
+  apply(ctx, {})
+  await ctx.tools.execute({
+    agent: 'ptc-agent',
+    calls: [
+      { id: 'rc', name: 'run_code', arguments: '{}' },
+      { id: 'p', name: 'pwsh', arguments: JSON.stringify({ command: 'Get-Date' }) },
+    ],
+  })
+  check('PTC 作用域查不到 pwsh', ctx.tools.get('pwsh', 'ptc-agent'), undefined)
+  check('PTC 批次不补 pwsh 分类', ctx.tools.get('pwsh').isConcurrencySafe, undefined)
   ctx.disposeAll()
 }
 
